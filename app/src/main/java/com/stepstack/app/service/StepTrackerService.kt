@@ -5,12 +5,10 @@ import android.content.*
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
-import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.stepstack.app.MainActivity
 import com.stepstack.app.data.AppDatabase
-import com.stepstack.app.data.DailyActivityEntity
 import com.stepstack.app.data.StepEventEntity
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -28,6 +26,10 @@ class StepTrackerService : Service() {
     companion object {
         private val _stepDetectorEvents = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
         const val ACTION_RESET_TRACKING = "com.stepstack.app.RESET_TRACKING"
+
+        /** True while the service instance is alive (used by the watchdog / diagnostics). */
+        @Volatile var isRunning: Boolean = false
+            private set
 
         val stepDetectorEvents = _stepDetectorEvents.asSharedFlow()
 
@@ -61,43 +63,69 @@ class StepTrackerService : Service() {
     private lateinit var counterManager: StepCounterManager
     private lateinit var db: AppDatabase
     private val serviceScope = CoroutineScope(Dispatchers.Main + SupervisorJob())
-    private var wakeLock: android.os.PowerManager.WakeLock? = null
+
+    /**
+     * Database writes run here, NOT in [serviceScope]: onDestroy cancels serviceScope, which
+     * used to cancel the "final save before death" before it could run.
+     */
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val NOTIFICATION_ID = 101
     private val CHANNEL_ID = "step_tracker_channel"
 
     private var currentSteps: Int = 0
-    private var lastSavedSteps: Int = 0
+    @Volatile private var lastSavedSteps: Int = 0
     private var lastSaveTime = 0L
+    private var lastNotificationText: String? = null
 
     // Debounce/Throttle: write to DB every 5 steps or every 30 seconds
     private val STEP_BATCH_THRESHOLD = 5
     private val TIME_BATCH_THRESHOLD_MS = 30000L
     private val DAY_ROLLOVER_CHECK_MS = 30000L
 
+    // Per-step detector events are buffered and written in batches instead of one row per step.
+    private val pendingStepEvents = ArrayList<StepEventEntity>()
+    private val STEP_EVENT_FLUSH_SIZE = 25
+
     override fun onCreate() {
         super.onCreate()
+        isRunning = true
         db = AppDatabase.getDatabase(this)
         counterManager = StepCounterManager(this)
 
-        // Acquire partial wake lock to keep sensors alive
-        val pm = getSystemService(POWER_SERVICE) as PowerManager
-        wakeLock = pm.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "StepStack:StepTrackerWakeLock")
-        wakeLock?.acquire()
+        // No wake lock: the hardware step counter keeps counting while the CPU sleeps, and the
+        // foreground service keeps the process alive. A permanent PARTIAL_WAKE_LOCK only
+        // drained the battery (and made OEM battery managers kill the app sooner).
 
         createNotificationChannel()
         startForegroundServiceWithNotification()
 
+        // Live count for UI + notification (may include a small per-step "provisional" cushion).
         counterManager.onStepUpdate = { steps ->
             currentSteps = steps
             _todaySteps.value = steps
             updateNotification()
+        }
 
+        // Counter-confirmed count only: this is what gets persisted, so the cushion can never
+        // leak into the database.
+        counterManager.onStepsConfirmed = { steps ->
             val now = System.currentTimeMillis()
-            // Throttle database writes
             if (steps - lastSavedSteps >= STEP_BATCH_THRESHOLD || (now - lastSaveTime > TIME_BATCH_THRESHOLD_MS)) {
                 saveStepsToDb(steps)
             }
+        }
+
+        // A day ended: persist its real total. Never write the live (possibly 0) count over it.
+        counterManager.onDayFinalized = { day, total ->
+            saveStepsToDb(total, day)
+            lastSavedSteps = 0
+            ioScope.launch { StepPersistence.pruneOldStepEvents(db) }
+        }
+
+        counterManager.onStepDetected = {
+            _stepDetectorEvents.tryEmit(Unit)
+            bufferStepEvent()
         }
 
         // Listen for workout updates to update notification
@@ -106,29 +134,22 @@ class StepTrackerService : Service() {
             launch { _workoutTimerSeconds.collect { updateNotification() } }
         }
 
-        counterManager.onStepDetected = {
-            _stepDetectorEvents.tryEmit(Unit)
-            // Instant feedback event (one physical step detected)
-            serviceScope.launch(Dispatchers.IO) {
-                db.activityDao().insertStepEvent(
-                    StepEventEntity(
-                        timestamp = System.currentTimeMillis(),
-                        epochDay = LocalDate.now().toEpochDay()
-                    )
-                )
-            }
-        }
-
-        // Check for day rollover BEFORE starting tracking so a stale baseline from
-        // yesterday never gets restored and displayed, even momentarily.
-        checkDayRollover()
+        // NOTE: no rollover check before startTracking(). If the service was dead overnight the
+        // persisted counter value is stale; the FIRST sensor reading closes yesterday correctly
+        // (see StepLogic.applyCounterEvent). Rolling over here used to wipe yesterday to 0 and
+        // hand every step taken while the service was dead to "today".
         counterManager.startTracking()
 
-        // Periodic day rollover check (covers the service staying alive across midnight)
+        // Close the day exactly at midnight even if this service gets killed before then.
+        MidnightScheduler.schedule(this)
+        ioScope.launch { StepPersistence.pruneOldStepEvents(db) }
+
+        // Periodic check (covers the service staying alive across midnight) + event flush
         serviceScope.launch {
             while (isActive) {
                 delay(DAY_ROLLOVER_CHECK_MS)
-                checkDayRollover()
+                counterManager.checkRollover()
+                flushStepEvents()
             }
         }
     }
@@ -151,58 +172,36 @@ class StepTrackerService : Service() {
         }
     }
 
-    private fun checkDayRollover() {
-        val today = LocalDate.now().toEpochDay()
-        val prefs = getSharedPreferences("stepstack_tracking_prefs", MODE_PRIVATE)
-        val lastDay = prefs.getLong("last_tracked_day", -1L)
-
-        if (lastDay != -1L && today > lastDay) {
-            Log.i("StepTrackerService", "New day detected ($today). Resetting today's baseline.")
-            // 1. Save final count for the old day explicitly
-            saveStepsToDb(currentSteps, lastDay)
-
-            // 2. Reset manager baseline using the latest raw value
-            counterManager.resetForNewDay()
-
-            // 3. Update state
-            prefs.edit().putLong("last_tracked_day", today).apply()
-            currentSteps = 0
-            lastSavedSteps = 0
-            _todaySteps.value = 0
-            updateNotification()
-        } else if (lastDay == -1L) {
-            // Initialize last_tracked_day on first run
-            prefs.edit().putLong("last_tracked_day", today).apply()
-        }
-    }
-
     private fun saveStepsToDb(steps: Int, day: Long = LocalDate.now().toEpochDay()) {
         lastSaveTime = System.currentTimeMillis()
 
-        serviceScope.launch(Dispatchers.IO) {
-            val existing = db.activityDao().getActivityForDay(day)
-
-            // Basic estimation: 0.04 kcal per step, 0.75m per step
-            val calories = (steps * 0.04).toInt() + (existing?.workoutMinutes ?: 0) * 7
-            val distance = (steps * 0.75).toInt()
-
-            val updated = (existing ?: DailyActivityEntity(day, steps, 0)).copy(
-                steps = steps,
-                caloriesBurned = calories,
-                distanceMeters = distance
-            )
-            db.activityDao().insertActivity(updated)
-
+        ioScope.launch {
+            StepPersistence.saveDay(db, day, steps)
             if (day == LocalDate.now().toEpochDay()) {
                 lastSavedSteps = steps
             }
         }
     }
 
+    private fun bufferStepEvent() {
+        pendingStepEvents.add(
+            StepEventEntity(timestamp = System.currentTimeMillis(), epochDay = LocalDate.now().toEpochDay())
+        )
+        if (pendingStepEvents.size >= STEP_EVENT_FLUSH_SIZE) flushStepEvents()
+    }
+
+    private fun flushStepEvents() {
+        if (pendingStepEvents.isEmpty()) return
+        val batch = ArrayList(pendingStepEvents)
+        pendingStepEvents.clear()
+        ioScope.launch { db.activityDao().insertStepEvents(batch) }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_RESET_TRACKING) {
             currentSteps = 0
             lastSavedSteps = 0
+            pendingStepEvents.clear()
             _todaySteps.value = 0
             if (::counterManager.isInitialized) {
                 counterManager.resetForNewUser()
@@ -213,8 +212,24 @@ class StepTrackerService : Service() {
     }
 
     private fun updateNotification() {
+        // Notifying on every single step is wasteful (and can be rate-limited by the system),
+        // so only post when the visible text actually changed.
+        val text = notificationText(currentSteps)
+        if (text == lastNotificationText) return
+        lastNotificationText = text
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         manager.notify(NOTIFICATION_ID, createNotification(currentSteps))
+    }
+
+    private fun notificationText(steps: Int): String {
+        val workoutName = _activeWorkoutName.value
+        val timer = _workoutTimerSeconds.value
+        return if (workoutName != null) {
+            val timeStr = if (timer != null) " - %02d:%02d".format(timer / 60, timer % 60) else ""
+            "Workout: $workoutName$timeStr | %,d steps".format(steps)
+        } else {
+            "Tracking steps: %,d steps today".format(steps)
+        }
     }
 
     private fun createNotification(steps: Int): Notification {
@@ -227,14 +242,7 @@ class StepTrackerService : Service() {
         )
 
         val workoutName = _activeWorkoutName.value
-        val timer = _workoutTimerSeconds.value
-
-        val contentText = if (workoutName != null) {
-            val timeStr = if (timer != null) " - %02d:%02d".format(timer / 60, timer % 60) else ""
-            "Workout: $workoutName$timeStr | %,d steps".format(steps)
-        } else {
-            "Tracking steps: %,d steps today".format(steps)
-        }
+        val contentText = notificationText(steps)
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle(if (workoutName != null) "Active Workout" else "Step Counter Active")
@@ -267,10 +275,13 @@ class StepTrackerService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
-        // Final save before death
-        saveStepsToDb(currentSteps)
-        counterManager.stopTracking()
-        wakeLock?.let { if (it.isHeld) it.release() }
+        isRunning = false
+        // Final save before death. Uses ioScope so serviceScope.cancel() below can't cancel it.
+        if (::counterManager.isInitialized) counterManager.stopTracking()
+        if (::db.isInitialized) {
+            saveStepsToDb(currentSteps)
+            flushStepEvents()
+        }
         serviceScope.cancel()
 
         try {

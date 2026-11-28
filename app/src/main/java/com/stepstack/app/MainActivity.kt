@@ -24,6 +24,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.health.connect.client.PermissionController
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.NavHostController
@@ -67,7 +68,7 @@ class MainActivity : ComponentActivity() {
 
                     DisposableEffect(Unit) {
                         val authListener = com.google.firebase.auth.FirebaseAuth.AuthStateListener { auth ->
-                            isLoggedIn = auth.currentUser != null
+                            isLoggedIn = auth.currentUser?.isAnonymous == false
                         }
                         com.google.firebase.auth.FirebaseAuth.getInstance().addAuthStateListener(authListener)
                         onDispose {
@@ -77,24 +78,43 @@ class MainActivity : ComponentActivity() {
 
                     val launcher = rememberLauncherForActivityResult(
                         ActivityResultContracts.RequestMultiplePermissions()
-                    ) { permissions ->
+                    ) { _ ->
+                        // Re-check the real state: the result map only contains the permissions
+                        // that were actually requested this time.
                         val activityGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                            permissions[Manifest.permission.ACTIVITY_RECOGNITION] ?: false
+                            ContextCompat.checkSelfPermission(context, Manifest.permission.ACTIVITY_RECOGNITION) ==
+                                PackageManager.PERMISSION_GRANTED
                         } else true
 
-                        val notificationGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                            permissions[Manifest.permission.POST_NOTIFICATIONS] ?: false
-                        } else true
+                        vm.activityPermissionGranted = activityGranted
 
-                        if (activityGranted && notificationGranted) {
+                        // Tracking only needs ACTIVITY_RECOGNITION. Denying notifications must NOT
+                        // stop step counting (the foreground service still runs without them).
+                        if (activityGranted) {
                             vm.startHardwareTracking(context)
                             ServiceWatchdogWorker.schedule(context)
+                        }
+                    }
+
+                    // Health Connect permission request (was never requested before, so every
+                    // Health Connect read threw and was only logged).
+                    val healthLauncher = rememberLauncherForActivityResult(
+                        PermissionController.createRequestPermissionResultContract()
+                    ) { granted ->
+                        if (granted.containsAll(com.stepstack.app.data.HEALTH_CONNECT_PERMISSIONS)) {
+                            vm.syncWithGoogleFit(context)
+                        }
+                    }
+                    SideEffect {
+                        vm.requestHealthPermissions = {
+                            healthLauncher.launch(com.stepstack.app.data.HEALTH_CONNECT_PERMISSIONS)
                         }
                     }
 
                     LaunchedEffect(Unit) {
                         vm.loadData(context)
                         ServiceWatchdogWorker.schedule(context)
+                        com.stepstack.app.service.watchdog.StatsSyncWorker.schedule(context)
                         
                         val pm = context.getSystemService(android.content.Context.POWER_SERVICE) as android.os.PowerManager
                         vm.isBatteryOptimizationIgnored = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -114,18 +134,17 @@ class MainActivity : ComponentActivity() {
                         } else true
                         vm.activityPermissionGranted = activityGranted
 
+                        // Start counting immediately if we're allowed to; the notification
+                        // permission is a nice-to-have and never blocks tracking.
+                        if (activityGranted) {
+                            vm.startHardwareTracking(context)
+                        }
+
                         if (needsActivity || needsNotifications) {
                             val perms = mutableListOf<String>()
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) perms.add(Manifest.permission.ACTIVITY_RECOGNITION)
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) perms.add(Manifest.permission.POST_NOTIFICATIONS)
-                            
-                            if (perms.isNotEmpty()) {
-                                launcher.launch(perms.toTypedArray())
-                            } else {
-                                vm.startHardwareTracking(context)
-                            }
-                        } else {
-                            vm.startHardwareTracking(context)
+                            if (needsActivity) perms.add(Manifest.permission.ACTIVITY_RECOGNITION)
+                            if (needsNotifications) perms.add(Manifest.permission.POST_NOTIFICATIONS)
+                            if (perms.isNotEmpty()) launcher.launch(perms.toTypedArray())
                         }
                     }
 
@@ -163,6 +182,10 @@ class MainActivity : ComponentActivity() {
                             },
                             onNavigateToOnboarding = { showOnboarding = true }
                         )
+                    }
+
+                    if (vm.showBackgroundHelp) {
+                        com.stepstack.app.ui.screens.BackgroundTrackingHelpDialog(vm)
                     }
                 }
             }

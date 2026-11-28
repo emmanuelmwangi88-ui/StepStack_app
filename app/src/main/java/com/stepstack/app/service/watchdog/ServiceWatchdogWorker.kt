@@ -26,6 +26,11 @@ class ServiceWatchdogWorker(context: Context, workerParams: WorkerParameters) :
             return Result.success()
         }
 
+        if (StepTrackerService.isRunning) {
+            Log.d("ServiceWatchdogWorker", "Service already running, nothing to do.")
+            return Result.success()
+        }
+
         val serviceIntent = Intent(applicationContext, StepTrackerService::class.java)
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

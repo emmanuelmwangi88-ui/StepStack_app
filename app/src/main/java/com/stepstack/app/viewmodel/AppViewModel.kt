@@ -117,6 +117,9 @@ class AppViewModel : ViewModel() {
         db = AppDatabase.getDatabase(context)
         val p = context.getSharedPreferences("stepstack_prefs", Context.MODE_PRIVATE)
         prefs = p
+
+        // Old builds signed demo users in anonymously; drop any leftover anonymous session.
+        FirebaseManager.clearAnonymousSession()
         
         if (androidx.health.connect.client.HealthConnectClient.getSdkStatus(context) == androidx.health.connect.client.HealthConnectClient.SDK_AVAILABLE) {
             healthConnectClient = androidx.health.connect.client.HealthConnectClient.getOrCreate(context)
@@ -158,7 +161,9 @@ class AppViewModel : ViewModel() {
             // History
             db.activityDao().getActivityFrom(0).let { history ->
                 activityHistory.clear()
-                activityHistory.addAll(history.map { DailyActivity(it.epochDay, it.steps, it.workoutMinutes) })
+                activityHistory.addAll(history.map {
+                    DailyActivity(it.epochDay, it.steps, it.workoutMinutes, it.goalForDay, it.distanceMeters, it.caloriesBurned)
+                })
                 activityHistory.sortBy { it.epochDay }
             }
 
@@ -166,32 +171,44 @@ class AppViewModel : ViewModel() {
             launch {
                 var lastCheckedDay = today
                 var job: Job? = null
+
+                fun observeDay(t: Long) {
+                    job?.cancel()
+                    job = launch {
+                        db.activityDao().observeActivityForDay(t).collect { entity ->
+                            entity?.let {
+                                val updated = DailyActivity(
+                                    it.epochDay, it.steps, it.workoutMinutes,
+                                    it.goalForDay, it.distanceMeters, it.caloriesBurned
+                                )
+                                val idx = activityHistory.indexOfFirst { a -> a.epochDay == t }
+                                if (idx != -1) activityHistory[idx] = updated
+                                else {
+                                    activityHistory.add(updated)
+                                    activityHistory.sortBy { a -> a.epochDay }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Start observing TODAY right away. This used to start only after the first
+                // midnight (lastCheckedDay began equal to today), so on a normal launch day the
+                // Room-backed value was never observed live.
+                observeDay(lastCheckedDay)
+
                 while (isActive) {
                     val t = java.time.LocalDate.now().toEpochDay()
                     if (t != lastCheckedDay) {
                         lastCheckedDay = t
                         currentDay = t // Update state to trigger UI refresh
-                        
-                        job?.cancel()
-                        job = launch {
-                            db.activityDao().observeActivityForDay(t).collect { entity ->
-                                entity?.let {
-                                    val idx = activityHistory.indexOfFirst { it.epochDay == t }
-                                    val updated = DailyActivity(it.epochDay, it.steps, it.workoutMinutes)
-                                    if (idx != -1) activityHistory[idx] = updated
-                                    else {
-                                        activityHistory.add(updated)
-                                        activityHistory.sortBy { it.epochDay }
-                                    }
-                                }
-                            }
-                        }
-                        
+                        observeDay(t)
+
                         // Reset daily transient states
                         waterIntake.intValue = 0
                         isWalking = false
                         walkCurrentSteps = 0
-                        
+
                         ensureTodayActivity()
                         updateStreak()
                         saveData() // Persist reset state
@@ -299,49 +316,14 @@ class AppViewModel : ViewModel() {
                 val localChallenges = getLocalChallenges()
                 val combinedChallenges = (remoteChallenges + localChallenges).distinctBy { it.id }
                 
-                val defaultPresetChallenges = listOf(
-                    Challenge(
-                        id = "default_7day_sprint",
-                        title = "7-Day Step Sprint",
-                        type = ChallengeType.DAILY_GOAL_STREAK,
-                        visibility = ChallengeVisibility.COMMUNITY,
-                        dailyGoalTarget = 10000,
-                        imageUrl = "https://images.unsplash.com/photo-1552674605-db6ffd4facb5?q=80&w=1000&auto=format&fit=crop",
-                        startDate = System.currentTimeMillis(),
-                        endDate = System.currentTimeMillis() + 7 * 86400000L,
-                        status = ChallengeStatus.ACTIVE
-                    ),
-                    Challenge(
-                        id = "default_weekend_warrior",
-                        title = "Weekend Warrior 25K",
-                        type = ChallengeType.RACE_TOTAL_STEPS,
-                        visibility = ChallengeVisibility.COMMUNITY,
-                        dailyGoalTarget = 12500,
-                        imageUrl = "https://images.unsplash.com/photo-1517836357463-d25dfeac3438?q=80&w=1000&auto=format&fit=crop",
-                        startDate = System.currentTimeMillis(),
-                        endDate = System.currentTimeMillis() + 3 * 86400000L,
-                        status = ChallengeStatus.ACTIVE
-                    ),
-                    Challenge(
-                        id = "default_community_marathon",
-                        title = "Community 50K Marathon",
-                        type = ChallengeType.TOTAL_STEPS_DURATION,
-                        visibility = ChallengeVisibility.COMMUNITY,
-                        dailyGoalTarget = 50000,
-                        imageUrl = "https://images.unsplash.com/photo-1534438327276-14e5300c3a48?q=80&w=1000&auto=format&fit=crop",
-                        startDate = System.currentTimeMillis(),
-                        endDate = System.currentTimeMillis() + 14 * 86400000L,
-                        status = ChallengeStatus.ACTIVE
-                    )
-                )
+                // Built-in community challenges: stable ids + fixed dates per period. Anything
+                // already stored in Firestore wins over the local template.
+                val storedIds = combinedChallenges.map { it.id }.toSet()
+                val presets = PresetChallenges.current().filter { it.id !in storedIds }
 
                 activeChallenges.clear()
-                if (combinedChallenges.isNotEmpty()) {
-                    activeChallenges.addAll(combinedChallenges)
-                } else {
-                    activeChallenges.addAll(defaultPresetChallenges)
-                }
-                
+                activeChallenges.addAll(combinedChallenges + presets)
+
                 if (FirebaseManager.isUserLoggedIn()) {
                     try {
                         FirebaseManager.saveUser(user)
@@ -355,7 +337,13 @@ class AppViewModel : ViewModel() {
                 }
                 
                 val remoteAllUsers = FirebaseManager.getAllUsers()
-                val combinedUsers = (remoteAllUsers + SampleData.sampleCommunityUsers).distinctBy { it.uid }
+                // Made-up community users exist for the offline demo only. In a real account they
+                // used to appear in friend search, and a friend request to one wrote a junk doc.
+                val combinedUsers = if (isDemoMode) {
+                    (remoteAllUsers + SampleData.sampleCommunityUsers).distinctBy { it.uid }
+                } else {
+                    remoteAllUsers
+                }
                 allUsers.clear()
                 allUsers.addAll(combinedUsers)
             } catch (e: Exception) {
@@ -544,73 +532,70 @@ class AppViewModel : ViewModel() {
 
     fun stopWalk() { isWalking = false }
 
+    /** Set by MainActivity; launches the Health Connect permission screen. */
+    var requestHealthPermissions: (() -> Unit)? = null
+
+    /**
+     * Health Connect is an OPTIONAL source used only to backfill past days that have no local
+     * data (e.g. steps walked before StepStack was installed).
+     *
+     * - Demo mode and signed-out users never touch it.
+     * - It uses aggregate(), which de-duplicates the same walk written by several apps
+     *   (Google Fit + Samsung Health used to be counted twice).
+     * - Today is never touched: the live sensor count is the source of truth. The old code
+     *   ratcheted today's number up permanently with whatever Health Connect reported.
+     */
     fun syncWithGoogleFit(context: Context) {
         val client = healthConnectClient ?: return
+        if (isDemoMode) return
         viewModelScope.launch {
             try {
-                val startTime = java.time.Instant.now().minus(java.time.Duration.ofDays(7))
-                val endTime = java.time.Instant.now()
-                val timeRangeFilter = androidx.health.connect.client.time.TimeRangeFilter.between(startTime, endTime)
-
-                // Read Steps
-                val stepsResponse = client.readRecords(
-                    androidx.health.connect.client.request.ReadRecordsRequest(
-                        recordType = androidx.health.connect.client.records.StepsRecord::class,
-                        timeRangeFilter = timeRangeFilter
-                    )
-                )
-                
-                // Read Calories
-                val caloriesResponse = client.readRecords(
-                    androidx.health.connect.client.request.ReadRecordsRequest(
-                        recordType = androidx.health.connect.client.records.TotalCaloriesBurnedRecord::class,
-                        timeRangeFilter = timeRangeFilter
-                    )
-                )
-
-                // Read Distance
-                val distanceResponse = client.readRecords(
-                    androidx.health.connect.client.request.ReadRecordsRequest(
-                        recordType = androidx.health.connect.client.records.DistanceRecord::class,
-                        timeRangeFilter = timeRangeFilter
-                    )
-                )
-                
-                val allDays = (stepsResponse.records.map { it.startTime.atZone(java.time.ZoneId.systemDefault()).toLocalDate().toEpochDay() } +
-                              caloriesResponse.records.map { it.startTime.atZone(java.time.ZoneId.systemDefault()).toLocalDate().toEpochDay() } +
-                              distanceResponse.records.map { it.startTime.atZone(java.time.ZoneId.systemDefault()).toLocalDate().toEpochDay() }).distinct()
-
-                allDays.forEach { day ->
-                    val daySteps = stepsResponse.records.filter { 
-                        it.startTime.atZone(java.time.ZoneId.systemDefault()).toLocalDate().toEpochDay() == day 
-                    }.sumOf { it.count }.toInt()
-
-                    val dayCalories = caloriesResponse.records.filter { 
-                        it.startTime.atZone(java.time.ZoneId.systemDefault()).toLocalDate().toEpochDay() == day 
-                    }.sumOf { it.energy.inKilocalories }.toInt()
-
-                    val dayDistance = distanceResponse.records.filter { 
-                        it.startTime.atZone(java.time.ZoneId.systemDefault()).toLocalDate().toEpochDay() == day 
-                    }.sumOf { it.distance.inMeters }.toInt()
-
-                    val existing = db.activityDao().getActivityForDay(day)
-                    db.activityDao().insertActivity(DailyActivityEntity(
-                        epochDay = day,
-                        steps = if (day == today) (existing?.steps ?: 0).coerceAtLeast(daySteps) else daySteps,
-                        workoutMinutes = existing?.workoutMinutes ?: 0,
-                        goalForDay = existing?.goalForDay ?: 8000,
-                        distanceMeters = if (dayDistance > 0) dayDistance else (daySteps * 0.75).toInt(),
-                        caloriesBurned = if (dayCalories > 0) dayCalories else (daySteps * 0.04).toInt()
-                    ))
+                val granted = client.permissionController.getGrantedPermissions()
+                if (!granted.containsAll(HEALTH_CONNECT_PERMISSIONS)) {
+                    requestHealthPermissions?.invoke()
+                    return@launch
                 }
-                
+
+                val zone = java.time.ZoneId.systemDefault()
+                val todayDate = java.time.LocalDate.now()
+                for (offset in 1L..7L) {
+                    val date = todayDate.minusDays(offset)
+                    val day = date.toEpochDay()
+                    val existing = db.activityDao().getActivityForDay(day)
+                    if ((existing?.steps ?: 0) > 0) continue // local data wins
+
+                    val total = client.aggregate(
+                        androidx.health.connect.client.request.AggregateRequest(
+                            metrics = setOf(androidx.health.connect.client.records.StepsRecord.COUNT_TOTAL),
+                            timeRangeFilter = androidx.health.connect.client.time.TimeRangeFilter.between(
+                                date.atStartOfDay(zone).toInstant(),
+                                date.plusDays(1).atStartOfDay(zone).toInstant()
+                            )
+                        )
+                    )[androidx.health.connect.client.records.StepsRecord.COUNT_TOTAL] ?: 0L
+                    if (total <= 0L) continue
+
+                    val steps = total.toInt()
+                    db.activityDao().insertActivity(
+                        DailyActivityEntity(
+                            epochDay = day,
+                            steps = steps,
+                            workoutMinutes = existing?.workoutMinutes ?: 0,
+                            goalForDay = existing?.goalForDay ?: customStepGoal,
+                            distanceMeters = (steps * 0.75).toInt(),
+                            caloriesBurned = (steps * 0.04).toInt()
+                        )
+                    )
+                }
+
                 healthConnectLinked = true
                 saveData(context)
-                
-                // Refresh local state
+
                 db.activityDao().getActivityFrom(0).let { history ->
                     activityHistory.clear()
-                    activityHistory.addAll(history.map { DailyActivity(it.epochDay, it.steps, it.workoutMinutes, it.goalForDay, it.distanceMeters, it.caloriesBurned) })
+                    activityHistory.addAll(history.map {
+                        DailyActivity(it.epochDay, it.steps, it.workoutMinutes, it.goalForDay, it.distanceMeters, it.caloriesBurned)
+                    })
                     activityHistory.sortBy { it.epochDay }
                 }
             } catch (e: Exception) {
@@ -892,6 +877,15 @@ class AppViewModel : ViewModel() {
         }
     }
 
+    /** Deletes the cloud account + data, then wipes local data. [onResult] gets null on success. */
+    fun deleteAccount(context: Context, password: String?, googleIdToken: String?, onResult: (String?) -> Unit) {
+        viewModelScope.launch {
+            val error = FirebaseManager.deleteAccount(password, googleIdToken)
+            if (error == null) clearUserData(context)
+            onResult(error)
+        }
+    }
+
     fun syncFromFirebase(context: Context, onResult: (Boolean) -> Unit = {}) {
         val firebaseUser = FirebaseManager.currentUser
         if (firebaseUser == null) {
@@ -1048,7 +1042,15 @@ class AppViewModel : ViewModel() {
         saveData(context)
     }
 
+    /** Controls the "keep step counting reliable" guide dialog. */
+    var showBackgroundHelp by mutableStateOf(false)
+
+    /** Shows the brand-specific guide first; its button then calls [openBatterySettings]. */
     fun requestIgnoreBatteryOptimizations(context: Context) {
+        showBackgroundHelp = true
+    }
+
+    fun openBatterySettings(context: Context) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             try {
                 val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)

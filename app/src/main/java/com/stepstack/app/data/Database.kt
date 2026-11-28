@@ -122,6 +122,13 @@ interface ActivityDao {
     @Insert
     suspend fun insertStepEvent(event: StepEventEntity)
 
+    @Insert
+    suspend fun insertStepEvents(events: List<StepEventEntity>)
+
+    /** Per-step rows are only needed for today's hourly chart; older rows are dead weight. */
+    @Query("DELETE FROM step_events WHERE epochDay < :day")
+    suspend fun pruneStepEventsBefore(day: Long)
+
     @Query("SELECT COUNT(*) FROM step_events WHERE epochDay = :day")
     suspend fun getStepCountForDay(day: Long): Int
 
@@ -155,7 +162,7 @@ class Converters {
 @Database(
     entities = [WorkoutEntity::class, WorkoutSessionEntity::class, DailyActivityEntity::class, StepEventEntity::class, AchievementEntity::class],
     version = 4,
-    exportSchema = false
+    exportSchema = true
 )
 @TypeConverters(Converters::class)
 abstract class AppDatabase : RoomDatabase() {
@@ -172,7 +179,11 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "stepstack_database"
                 )
-                .fallbackToDestructiveMigration()
+                // Versions 1-3 shipped before migrations were tracked, so they may still be
+                // rebuilt from scratch. From version 4 on, every schema bump MUST add a real
+                // Migration (schemas are exported to app/schemas) or the app will crash on
+                // upgrade instead of silently wiping users' step history.
+                .fallbackToDestructiveMigrationFrom(1, 2, 3)
                 .build()
                 INSTANCE = instance
                 instance

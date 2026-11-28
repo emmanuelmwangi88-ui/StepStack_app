@@ -1,7 +1,6 @@
 package com.stepstack.app.service
 
 import android.content.Context
-import android.content.SharedPreferences
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
@@ -10,24 +9,20 @@ import android.util.Log
 import java.time.LocalDate
 
 /**
- * Robust manager for hardware step sensors.
+ * Manager for the hardware step sensors.
  *
- * Design:
- * 1. TYPE_STEP_COUNTER is the absolute source of truth. Every value it reports
- *    is trusted immediately and fully — nothing is ever allowed to block or
- *    override it.
- * 2. TYPE_STEP_DETECTOR is used ONLY for instant per-step UI feedback between
- *    counter batches (the OS can delay/batch counter events by many seconds).
- *    Its contribution is capped and is wiped out the moment a real counter
- *    event arrives, so it can never permanently corrupt the displayed count.
- * 3. Raw sensor jumps that are physically implausible (e.g. thousands of
- *    "steps" in under a second, which can happen on some OEMs after a sensor
- *    glitch) are clamped rather than trusted outright.
+ * 1. TYPE_STEP_COUNTER is the source of truth. All arithmetic (baseline, reboot, new day,
+ *    glitch guard) lives in the pure [StepLogic] so it is unit-tested.
+ * 2. TYPE_STEP_DETECTOR is used only for instant per-step UI feedback between counter
+ *    batches. Its contribution is capped and wiped by the next real counter event.
+ * 3. A day that ends is reported through [onDayFinalized] with its real total. The caller
+ *    persists it; nothing here ever writes a 0 over a finished day.
  */
 class StepCounterManager(context: Context) : SensorEventListener {
 
-    private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
-    private val prefs: SharedPreferences = context.getSharedPreferences("stepstack_tracking_prefs", Context.MODE_PRIVATE)
+    private val appContext = context.applicationContext
+    private val sensorManager = appContext.getSystemService(Context.SENSOR_SERVICE) as SensorManager
+    private val store = StepStateStore(appContext)
 
     private val stepCounterSensor: Sensor? = sensorManager.getDefaultSensor(Sensor.TYPE_STEP_COUNTER)
     private val stepDetectorSensor: Sensor? = sensorManager.getDefaultSensor(Sensor.TYPE_STEP_DETECTOR)
@@ -35,75 +30,53 @@ class StepCounterManager(context: Context) : SensorEventListener {
     val isStepCounterAvailable: Boolean = stepCounterSensor != null
     val isStepDetectorAvailable: Boolean = stepDetectorSensor != null
 
-    /** Persisted baseline: the raw sensor value at the very start of the current day. */
-    private var baselineSteps: Int
-        get() = prefs.getInt("baseline_steps", -1)
-        set(value) = prefs.edit().putInt("baseline_steps", value).apply()
-
-    /** Persisted last known raw value, used for reboot detection and restore-on-start. */
-    private var lastKnownRawValue: Int
-        get() = prefs.getInt("last_known_raw_value", -1)
-        set(value) = prefs.edit().putInt("last_known_raw_value", value).apply()
-
-    /** Persisted epoch day for baseline tracking. */
-    private var baselineEpochDay: Long
-        get() = prefs.getLong("baseline_epoch_day", -1L)
-        set(value) = prefs.edit().putLong("baseline_epoch_day", value).apply()
-
     // Callbacks for the service/UI
-    var onStepUpdate: ((Int) -> Unit)? = null      // Source of truth (today's total)
-    var onStepDetected: (() -> Unit)? = null       // Instant event (one physical step)
+    var onStepUpdate: ((Int) -> Unit)? = null                 // Source of truth (today's total)
+    var onStepDetected: (() -> Unit)? = null                  // Instant event (one physical step)
+    var onDayFinalized: ((day: Long, total: Int) -> Unit)? = null
 
-    /** Last value confirmed directly by the hardware step counter. Always trusted. */
+    /** Counter-confirmed value only (never includes the per-step UI cushion); safe to persist. */
+    var onStepsConfirmed: ((Int) -> Unit)? = null
+
+    /** Last value confirmed directly by the hardware step counter. */
     private var confirmedSteps: Int = 0
 
-    /**
-     * Cushion added on top of confirmedSteps purely for instant UI feedback between
-     * counter batches. Capped so it can never drift far from reality, and reset to
-     * zero the instant a real counter event lands.
-     */
+    /** Cushion for instant UI feedback between counter batches; reset on every counter event. */
     private var provisionalExtra: Int = 0
-    private val MAX_PROVISIONAL_AHEAD = 5
+    private val maxProvisionalAhead = 5
 
-    /** Guards against implausible single-event jumps (sensor glitches / OEM bugs). */
-    private val MAX_PLAUSIBLE_STEPS_PER_EVENT = 2000
+    /** Day the last emitted [onStepUpdate] value belongs to. */
+    private var emittedDay: Long = -1L
+
+    /**
+     * True once this process received a real counter reading. Until then the persisted
+     * `lastRaw` may be hours old, so a rollover based on it would hand every step taken
+     * while the service was dead to "today" (the original 2k-in-the-morning bug).
+     */
+    private var sawCounterEvent = false
 
     fun startTracking() {
         if (!isStepCounterAvailable) {
-            Log.e("StepCounterManager", "Hardware Step Counter not available on this device.")
+            Log.e(TAG, "Hardware Step Counter not available on this device.")
         }
         if (!isStepDetectorAvailable) {
-            Log.w("StepCounterManager", "Step Detector not available — instant feedback disabled, counter-only mode.")
+            Log.w(TAG, "Step Detector not available — instant feedback disabled, counter-only mode.")
         }
 
-        // Check if a new calendar day has started since last tracking session.
-        val todayEpochDay = LocalDate.now().toEpochDay()
-        val savedEpochDay = baselineEpochDay
-        if (savedEpochDay != todayEpochDay) {
-            Log.i("StepCounterManager", "New day detected ($todayEpochDay vs $savedEpochDay). Resetting step baseline to 0.")
-            baselineSteps = -1
-            lastKnownRawValue = -1
-            baselineEpochDay = todayEpochDay
-        }
-
-        // Restore today's confirmed count from storage and push it immediately so the
-        // UI/notification don't sit at 0 waiting for the next physical step.
-        val savedBaseline = baselineSteps
-        val savedRaw = lastKnownRawValue
-        confirmedSteps = if (savedBaseline != -1 && savedRaw != -1) {
-            (savedRaw - savedBaseline).coerceAtLeast(0)
-        } else {
-            0
-        }
+        // Restore today's count so the UI/notification don't sit at 0 until the next step.
+        // If the saved baseline belongs to an earlier day we do NOT touch it here: the first
+        // sensor reading closes that day with its real total (see StepLogic.applyCounterEvent).
+        val today = LocalDate.now().toEpochDay()
+        val state = StepStateStore.withLock { store.load() }
+        confirmedSteps = if (state.hasBaseline && state.baselineDay == today) state.stepsSoFar else 0
         provisionalExtra = 0
+        emittedDay = today
         onStepUpdate?.invoke(confirmedSteps)
+        onStepsConfirmed?.invoke(confirmedSteps)
 
-        // Counter sensor for accuracy (Source of Truth)
         stepCounterSensor?.let {
             sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_NORMAL)
         }
-
-        // Detector sensor for real-time responsiveness
         stepDetectorSensor?.let {
             sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_FASTEST)
         }
@@ -117,17 +90,11 @@ class StepCounterManager(context: Context) : SensorEventListener {
         if (event == null) return
 
         when (event.sensor.type) {
-            Sensor.TYPE_STEP_COUNTER -> {
-                val rawValue = event.values[0].toInt()
-                handleCounterEvent(rawValue)
-            }
+            Sensor.TYPE_STEP_COUNTER -> handleCounterEvent(event.values[0].toInt())
             Sensor.TYPE_STEP_DETECTOR -> {
                 if (event.values[0] == 1.0f) {
                     onStepDetected?.invoke()
-
-                    // Instant feedback only — capped so it can never drift far ahead
-                    // and never blocks a subsequent real counter update.
-                    if (provisionalExtra < MAX_PROVISIONAL_AHEAD) {
+                    if (provisionalExtra < maxProvisionalAhead) {
                         provisionalExtra++
                         onStepUpdate?.invoke(confirmedSteps + provisionalExtra)
                     }
@@ -136,72 +103,58 @@ class StepCounterManager(context: Context) : SensorEventListener {
         }
     }
 
-    private fun handleCounterEvent(currentRawValue: Int) {
-        // If baseline has not been established for today, set it directly to the current raw value.
-        if (baselineSteps == -1) {
-            Log.i("StepCounterManager", "Setting initial step baseline to $currentRawValue")
-            baselineSteps = currentRawValue
-            baselineEpochDay = LocalDate.now().toEpochDay()
-            lastKnownRawValue = currentRawValue
-            confirmedSteps = 0
-            provisionalExtra = 0
-            onStepUpdate?.invoke(0)
-            return
+    private fun handleCounterEvent(raw: Int) {
+        sawCounterEvent = true
+        val today = LocalDate.now().toEpochDay()
+        val result = StepStateStore.withLock {
+            val r = StepLogic.applyCounterEvent(store.load(), raw, today)
+            store.save(r.state)
+            r
         }
+        publish(result, today)
+    }
 
-        val previousRaw = lastKnownRawValue
-
-        // REBOOT DETECTION: raw counter resets to a small number after a device reboot.
-        if (previousRaw != -1 && currentRawValue < previousRaw) {
-            Log.i("StepCounterManager", "Device reboot detected. Adjusting baseline.")
-            val todayStepsBeforeReboot = (previousRaw - baselineSteps).coerceAtLeast(0)
-            baselineSteps = currentRawValue - todayStepsBeforeReboot
+    /**
+     * Service-alive day change: closes the old day with the last known counter value.
+     * Safe to call often; does nothing unless the date changed (or the display is stale
+     * because [MidnightReceiver] already closed the day).
+     */
+    fun checkRollover() {
+        if (!sawCounterEvent) return // persisted lastRaw may be stale; let the first reading decide
+        val today = LocalDate.now().toEpochDay()
+        val result = StepStateStore.withLock {
+            val r = StepLogic.rolloverIfNewDay(store.load(), today)
+            store.save(r.state)
+            r
         }
-        // SANITY CHECK: guard against implausible single-event jumps.
-        else if (previousRaw != -1) {
-            val delta = currentRawValue - previousRaw
-            if (delta > MAX_PLAUSIBLE_STEPS_PER_EVENT) {
-                Log.w("StepCounterManager", "Implausible step jump ($delta) — adjusting baseline.")
-                val excess = delta - MAX_PLAUSIBLE_STEPS_PER_EVENT
-                baselineSteps += excess
-            }
+        if (result.finalizedDay != null || emittedDay != today) publish(result, today)
+    }
+
+    private fun publish(result: StepResult, today: Long) {
+        val day = result.finalizedDay
+        val total = result.finalizedTotal
+        if (day != null && total != null) {
+            Log.i(TAG, "Day $day finalized with $total steps")
+            onDayFinalized?.invoke(day, total)
         }
-
-        lastKnownRawValue = currentRawValue
-
-        val todaySteps = (lastKnownRawValue - baselineSteps).coerceAtLeast(0)
-
-        // The counter is ground truth: always adopt it and clear the predictive cushion.
-        confirmedSteps = todaySteps
+        confirmedSteps = result.todaySteps
         provisionalExtra = 0
+        emittedDay = today
         onStepUpdate?.invoke(confirmedSteps)
+        onStepsConfirmed?.invoke(confirmedSteps)
     }
 
-    /**
-     * Resets the baseline for a new day.
-     * Call this at midnight / on day rollover.
-     */
-    fun resetForNewDay(currentRaw: Int? = null) {
-        val newBaseline = currentRaw ?: lastKnownRawValue
-        if (newBaseline != -1) {
-            Log.i("StepCounterManager", "Day rollover: Setting new baseline to $newBaseline")
-            baselineSteps = newBaseline
-            baselineEpochDay = LocalDate.now().toEpochDay()
-            confirmedSteps = 0
-            provisionalExtra = 0
-            onStepUpdate?.invoke(0)
-        }
-    }
-
-    /**
-     * Resets all persisted baselines and counts when logging out or switching accounts.
-     */
+    /** Resets all persisted baselines and counts when logging out or switching accounts. */
     fun resetForNewUser() {
-        prefs.edit().clear().apply()
+        StepStateStore.withLock { store.clear() }
         confirmedSteps = 0
         provisionalExtra = 0
         onStepUpdate?.invoke(0)
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+
+    private companion object {
+        const val TAG = "StepCounterManager"
+    }
 }

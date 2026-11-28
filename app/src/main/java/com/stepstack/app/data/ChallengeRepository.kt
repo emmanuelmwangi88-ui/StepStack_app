@@ -72,10 +72,24 @@ object ChallengeRepository {
         val me = FirebaseManager.userId
         val challengeRef = db.collection("challenges").document(challengeId)
 
-        val challenge = challengeRef.get().await()
-            .toObject(Challenge::class.java)
-            ?.copy(id = challengeId)
-            ?: error("Challenge not found")
+        // A preset nobody has joined yet has no document (and security rules can't evaluate a
+        // read of a missing document), so show it as an empty board instead of an error.
+        val preset = PresetChallenges.findById(challengeId)
+        val remote = try {
+            challengeRef.get().await().toObject(Challenge::class.java)?.copy(id = challengeId)
+        } catch (e: Exception) {
+            if (preset == null) throw e else null
+        }
+        if (remote == null && preset != null) {
+            return@firestoreCall ChallengeSnapshot(
+                challenge = preset,
+                standings = emptyList(),
+                invited = emptyList(),
+                myStatus = null,
+                isCreator = false
+            )
+        }
+        val challenge = remote ?: error("Challenge not found")
 
         // Parsed by hand: ChallengeParticipant has non-default constructor params, which
         // Firestore's toObject() can't instantiate.
@@ -181,8 +195,36 @@ object ChallengeRepository {
         if (wasInvited) {
             participantRef.update(mapOf("status" to ParticipantStatus.ACCEPTED.name, "joinedAt" to now)).await()
         } else {
-            // Rules allow a non-creator to change ONLY participantIds, adding only themselves.
-            challengeRef.update("participantIds", FieldValue.arrayUnion(uid)).await()
+            val exists = try {
+                challengeRef.get().await().exists()
+            } catch (e: Exception) {
+                // Reading a missing document is denied by the rules; for a preset that means
+                // "not created yet".
+                if (PresetChallenges.isPresetId(challenge.id)) false else throw e
+            }
+
+            if (!exists && PresetChallenges.isPresetId(challenge.id)) {
+                // First person to join this period creates the shared document. createdBy is
+                // "system" so nobody can edit or delete it afterwards (rules enforce this).
+                challengeRef.set(
+                    mapOf(
+                        "id" to challenge.id,
+                        "title" to challenge.title,
+                        "type" to challenge.type.name,
+                        "visibility" to ChallengeVisibility.COMMUNITY.name,
+                        "imageUrl" to challenge.imageUrl,
+                        "createdBy" to "system",
+                        "startDate" to challenge.startDate,
+                        "endDate" to challenge.endDate,
+                        "dailyGoalTarget" to challenge.dailyGoalTarget,
+                        "status" to ChallengeStatus.ACTIVE.name,
+                        "participantIds" to listOf(uid)
+                    )
+                ).await()
+            } else {
+                // Rules allow a non-creator to change ONLY participantIds, adding only themselves.
+                challengeRef.update("participantIds", FieldValue.arrayUnion(uid)).await()
+            }
             participantRef.set(
                 mapOf(
                     "challengeId" to challenge.id,

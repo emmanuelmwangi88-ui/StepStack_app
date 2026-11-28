@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Android 11 and below. The step baseline is the raw hardware counter value, which is
+  completely different on a new phone or after a reinstall. Restoring it would make the
+  first morning after a restore show a wrong "steps today". Everything else still backs up.
+-->
+<full-backup-content>
+    <exclude domain="sharedpref" path="stepstack_tracking_prefs.xml" />
+</full-backup-content>

@@ -36,6 +36,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
 import androidx.credentials.CredentialManager
+import androidx.credentials.CustomCredential
+import androidx.credentials.exceptions.GetCredentialCancellationException
 import androidx.credentials.GetCredentialRequest
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
@@ -55,6 +57,7 @@ fun AuthScreen(
     var password by remember { mutableStateOf("") }
     var isLoading by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+    var infoMessage by remember { mutableStateOf<String?>(null) }
     var passwordVisible by remember { mutableStateOf(false) }
     var showLoginForm by remember { mutableStateOf(false) }
     
@@ -78,12 +81,22 @@ fun AuthScreen(
             try {
                 val result = credentialManager.getCredential(context = context, request = request)
                 val credential = result.credential
-                
-                if (credential is GoogleIdTokenCredential) {
-                    val firebaseCredential = GoogleAuthProvider.getCredential(credential.idToken, null)
+
+                // With the Credential Manager library Google returns a CustomCredential, never a
+                // GoogleIdTokenCredential directly. The old `is GoogleIdTokenCredential` check was
+                // always false, so sign-in silently did nothing and showed no error.
+                if (credential is CustomCredential &&
+                    credential.type == GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
+                ) {
+                    val google = GoogleIdTokenCredential.createFrom(credential.data)
+                    val firebaseCredential = GoogleAuthProvider.getCredential(google.idToken, null)
                     auth.signInWithCredential(firebaseCredential).await()
                     onAuthSuccess()
+                } else {
+                    errorMessage = "Google sign-in returned an unexpected credential. Please try again."
                 }
+            } catch (e: GetCredentialCancellationException) {
+                // user closed the Google sheet: not an error
             } catch (e: Exception) {
                 errorMessage = "Google sign-in failed: ${e.localizedMessage}"
             } finally {
@@ -106,14 +119,35 @@ fun AuthScreen(
             LoginUI(
                 savedProfilePhoto = savedProfilePhoto,
                 email = email,
-                onEmailChange = { email = it; errorMessage = null },
+                onEmailChange = { email = it; errorMessage = null; infoMessage = null },
                 password = password,
                 onPasswordChange = { password = it; errorMessage = null },
                 passwordVisible = passwordVisible,
                 onTogglePasswordVisibility = { passwordVisible = !passwordVisible },
                 errorMessage = errorMessage,
+                infoMessage = infoMessage,
                 isLoading = isLoading,
-                onBack = { showLoginForm = false },
+                onBack = { showLoginForm = false; errorMessage = null; infoMessage = null },
+                onForgotPassword = {
+                    // Password RESET (not email verification): sends a reset link on request.
+                    val address = email.trim()
+                    if (address.isBlank()) {
+                        errorMessage = "Enter your email above first, then tap Forgot password"
+                    } else {
+                        isLoading = true
+                        scope.launch {
+                            try {
+                                auth.sendPasswordResetEmail(address).await()
+                                errorMessage = null
+                                infoMessage = "If an account exists for $address, a reset link is on its way."
+                            } catch (e: Exception) {
+                                errorMessage = e.localizedMessage ?: "Couldn't send the reset email"
+                            } finally {
+                                isLoading = false
+                            }
+                        }
+                    }
+                },
                 onLogin = {
                     if (email.isBlank() || password.isBlank()) {
                         errorMessage = "Please fill in all fields"
@@ -268,8 +302,10 @@ private fun LoginUI(
     passwordVisible: Boolean,
     onTogglePasswordVisibility: () -> Unit,
     errorMessage: String?,
+    infoMessage: String?,
     isLoading: Boolean,
     onBack: () -> Unit,
+    onForgotPassword: () -> Unit,
     onLogin: () -> Unit
 ) {
     Column(
@@ -350,10 +386,26 @@ private fun LoginUI(
             singleLine = true
         )
         
+        TextButton(
+            onClick = onForgotPassword,
+            enabled = !isLoading,
+            modifier = Modifier.align(Alignment.End)
+        ) {
+            Text("Forgot password?")
+        }
+
         AnimatedVisibility(visible = errorMessage != null) {
             Text(
                 text = errorMessage ?: "",
                 color = MaterialTheme.colorScheme.error,
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.padding(top = 8.dp)
+            )
+        }
+        AnimatedVisibility(visible = infoMessage != null) {
+            Text(
+                text = infoMessage ?: "",
+                color = MaterialTheme.colorScheme.primary,
                 style = MaterialTheme.typography.bodySmall,
                 modifier = Modifier.padding(top = 8.dp)
             )

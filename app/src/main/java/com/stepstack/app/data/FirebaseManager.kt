@@ -3,7 +3,10 @@ package com.stepstack.app.data
 import android.util.Log
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.database.FirebaseDatabase
+import com.google.firebase.auth.EmailAuthProvider
+import com.google.firebase.auth.GoogleAuthProvider
 import com.google.firebase.firestore.DocumentSnapshot
+import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.SetOptions
@@ -60,9 +63,19 @@ object FirebaseManager {
     private val firestore: FirebaseFirestore get() = FirebaseFirestore.getInstance()
 
     val currentUser get() = auth.currentUser
-    val userId get() = currentUser?.uid
 
-    fun isUserLoggedIn(): Boolean = currentUser != null
+    /** Uid of the signed-in ACCOUNT. Anonymous sessions never count (demo mode uses no Firebase). */
+    val userId get() = currentUser?.takeIf { !it.isAnonymous }?.uid
+
+    fun isUserLoggedIn(): Boolean = userId != null
+
+    /**
+     * Older builds silently signed demo users in anonymously, which made them look "logged in"
+     * and let them read every user document. Drop any such leftover session.
+     */
+    fun clearAnonymousSession() {
+        if (auth.currentUser?.isAnonymous == true) auth.signOut()
+    }
 
     // region Realtime Database (Existing)
     suspend fun saveUser(user: User) {
@@ -156,14 +169,19 @@ object FirebaseManager {
     private suspend fun syncUserToFirestore(user: User) {
         val id = userId ?: return
         try {
-            val displayName = user.name.ifBlank { user.email.split("@").firstOrNull() ?: "Athlete" }
-            val username = user.email.split("@").firstOrNull()?.ifBlank { "athlete" } ?: "athlete"
-            val firestoreUser = mutableMapOf(
+            val displayName = user.name.ifBlank { "Athlete" }
+            // Public handle comes from the display name, never from the email address: this
+            // document is readable by every signed-in user and "@handle" is shown in the app.
+            val username = displayName.lowercase().filter { it.isLetterOrDigit() }.ifBlank { "athlete" }
+            val firestoreUser = mutableMapOf<String, Any>(
                 "uid" to id,
                 "username" to username,
+                "usernameLower" to username,
                 "displayName" to displayName,
+                "displayNameLower" to displayName.lowercase(),
                 "avatarUrl" to user.photoUrl,
-                "weight" to user.weight,
+                // Body weight is private. Older builds published it here; remove it.
+                "weight" to FieldValue.delete(),
                 "lastSyncedAt" to System.currentTimeMillis()
             )
             firestore.collection("users").document(id)
@@ -177,8 +195,10 @@ object FirebaseManager {
     suspend fun updateFcmToken(token: String) {
         val id = userId ?: return
         try {
+            // Private sub-document (owner-only by rules); the public users doc is world-readable.
             firestore.collection("users").document(id)
-                .update("fcmToken", token)
+                .collection("private").document("profile")
+                .set(mapOf("fcmToken" to token), SetOptions.merge())
                 .await()
         } catch (e: Exception) {
             Log.e("FirebaseManager", "Error updating FCM token", e)
@@ -214,27 +234,29 @@ object FirebaseManager {
     }
 
     suspend fun searchUsers(query: String): List<FirestoreUser> {
+        if (!isUserLoggedIn()) return emptyList()
         return try {
             val q = query.trim().lowercase()
             if (q.isBlank()) return emptyList()
-            val snapshot = firestore.collection("users")
-                .limit(100)
+
+            // Server-side prefix search on the lowercase fields (cheap and scales).
+            suspend fun prefix(field: String) = firestore.collection("users")
+                .orderBy(field)
+                .startAt(q)
+                .endAt(q + "\uf8ff")
+                .limit(20)
                 .get()
                 .await()
+                .documents
+                .mapNotNull { it.toFirestoreUserSafe() }
 
-            val firestoreResults = snapshot.documents.mapNotNull { doc ->
-                val u = doc.toFirestoreUserSafe() ?: return@mapNotNull null
-                if (u.displayName.lowercase().contains(q) || u.username.lowercase().contains(q)) {
-                    u
-                } else null
-            }
+            val byPrefix = (prefix("usernameLower") + prefix("displayNameLower")).distinctBy { it.uid }
+            if (byPrefix.isNotEmpty()) return byPrefix.filter { it.uid != userId }
 
-            val all = getAllUsers()
-            val rtdbResults = all.filter {
-                it.displayName.lowercase().contains(q) || it.username.lowercase().contains(q)
-            }
-
-            (firestoreResults + rtdbResults).distinctBy { it.uid }
+            // Accounts created before the lowercase fields existed: bounded client-side fallback.
+            firestore.collection("users").limit(100).get().await().documents
+                .mapNotNull { it.toFirestoreUserSafe() }
+                .filter { it.uid != userId && (it.displayName.lowercase().contains(q) || it.username.lowercase().contains(q)) }
         } catch (e: Exception) {
             Log.e("FirebaseManager", "Error searching users", e)
             emptyList()
@@ -255,15 +277,12 @@ object FirebaseManager {
     suspend fun acceptFriendRequest(friendId: String) {
         val id = userId ?: return
         try {
-            val docRef1 = firestore.collection("friendships").document("${friendId}_${id}")
-            val docRef2 = firestore.collection("friendships").document("${id}_${friendId}")
-            
-            val snap1 = docRef1.get().await()
-            if (snap1.exists()) {
-                docRef1.update("status", FriendshipStatus.ACCEPTED.name, "updatedAt", System.currentTimeMillis()).await()
-            } else {
-                docRef2.update("status", FriendshipStatus.ACCEPTED.name, "updatedAt", System.currentTimeMillis()).await()
-            }
+            // Requests are stored as "<sender>_<receiver>". Only the RECEIVER may accept, so the
+            // document is always "<friendId>_<me>". (The old fallback to "<me>_<friendId>" let a
+            // sender accept their own request.)
+            firestore.collection("friendships").document("${friendId}_${id}")
+                .update("status", FriendshipStatus.ACCEPTED.name, "updatedAt", System.currentTimeMillis())
+                .await()
         } catch (e: Exception) {
             Log.e("FirebaseManager", "Error accepting friend request", e)
         }
@@ -351,18 +370,9 @@ object FirebaseManager {
         }
     }
 
-    private suspend fun ensureAuth() {
-        if (auth.currentUser == null) {
-            try {
-                auth.signInAnonymously().await()
-            } catch (e: Exception) {
-                Log.e("FirebaseManager", "Error signing in anonymously", e)
-            }
-        }
-    }
-
     suspend fun getAllUsers(limit: Long = 50): List<FirestoreUser> {
-        ensureAuth()
+        // Signed-out / demo users never touch Firestore (this used to sign them in anonymously).
+        if (!isUserLoggedIn()) return emptyList()
         val userMap = mutableMapOf<String, FirestoreUser>()
 
         try {
@@ -382,24 +392,7 @@ object FirebaseManager {
         if (uid.isBlank()) return null
         return try {
             val doc = firestore.collection("users").document(uid).get().await()
-            if (doc.exists()) {
-                doc.toFirestoreUserSafe()
-            } else {
-                val rtdbSnap = rtdb.getReference("users").child(uid).get().await()
-                if (rtdbSnap.exists()) {
-                    val map = rtdbSnap.value as? Map<*, *>
-                    val name = map?.get("name") as? String ?: ""
-                    val email = map?.get("email") as? String ?: ""
-                    val photoUrl = map?.get("photoUrl") as? String ?: ""
-                    val username = email.split("@").firstOrNull()?.ifBlank { "athlete" } ?: "athlete"
-                    FirestoreUser(
-                        uid = uid,
-                        username = username,
-                        displayName = name.ifBlank { username.replaceFirstChar { if (it.isLowerCase()) it.titlecase() else it.toString() } },
-                        avatarUrl = photoUrl
-                    )
-                } else null
-            }
+            if (doc.exists()) doc.toFirestoreUserSafe() else null
         } catch (e: Exception) {
             Log.e("FirebaseManager", "Error fetching firestore user", e)
             null
@@ -511,5 +504,70 @@ object FirebaseManager {
 
     fun logout() {
         auth.signOut()
+    }
+
+    /** True if the signed-in account uses email + password (otherwise it is a Google account). */
+    fun usesPasswordSignIn(): Boolean =
+        currentUser?.providerData?.any { it.providerId == EmailAuthProvider.PROVIDER_ID } == true
+
+    /**
+     * Permanently deletes the account and its cloud data (required by Google Play).
+     *
+     * Re-authenticates FIRST: if that fails nothing has been deleted. Pass [password] for email
+     * accounts or a fresh [googleIdToken] for Google accounts. Returns null on success, or a
+     * user-readable error message.
+     *
+     * Not deleted: challenges the user created (other people may still be taking part). Their own
+     * participant rows are removed.
+     */
+    suspend fun deleteAccount(password: String?, googleIdToken: String?): String? {
+        val user = currentUser?.takeIf { !it.isAnonymous } ?: return "You are not signed in."
+        val uid = user.uid
+        return try {
+            val credential = when {
+                usesPasswordSignIn() -> {
+                    val email = user.email ?: return "This account has no email address."
+                    if (password.isNullOrBlank()) return "Enter your password to confirm."
+                    EmailAuthProvider.getCredential(email, password)
+                }
+                googleIdToken != null -> GoogleAuthProvider.getCredential(googleIdToken, null)
+                else -> return "Please confirm with your Google account."
+            }
+            user.reauthenticate(credential).await()
+
+            suspend fun deleteAll(docs: List<DocumentSnapshot>) = docs.forEach { it.reference.delete().await() }
+
+            deleteAll(firestore.collection("dailySteps").whereEqualTo("userId", uid).get().await().documents)
+            deleteAll(firestore.collection("friendships").whereEqualTo("userId", uid).get().await().documents)
+            deleteAll(firestore.collection("friendships").whereEqualTo("friendId", uid).get().await().documents)
+
+            // Leave every challenge: remove my participant row and my entry in participantIds is left
+            // (rules only allow adding), so just drop the row that holds my progress.
+            firestore.collection("challenges").whereArrayContains("participantIds", uid).get().await()
+                .documents.forEach { c ->
+                    try {
+                        c.reference.collection("participants").document(uid).delete().await()
+                    } catch (e: Exception) {
+                        Log.w("FirebaseManager", "Could not remove participant row for ${c.id}", e)
+                    }
+                }
+
+            firestore.collection("users").document(uid).collection("private").document("profile").delete().await()
+            firestore.collection("users").document(uid).delete().await()
+
+            for (node in listOf("users", "activity", "sessions")) {
+                try { rtdb.getReference(node).child(uid).removeValue().await() } catch (e: Exception) {
+                    Log.w("FirebaseManager", "Could not clear RTDB $node", e)
+                }
+            }
+
+            user.delete().await()
+            null
+        } catch (e: com.google.firebase.auth.FirebaseAuthInvalidCredentialsException) {
+            "Wrong password. Nothing was deleted."
+        } catch (e: Exception) {
+            Log.e("FirebaseManager", "Error deleting account", e)
+            e.localizedMessage ?: "Couldn't delete the account. Please try again."
+        }
     }
 }

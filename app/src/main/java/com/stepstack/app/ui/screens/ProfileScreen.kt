@@ -70,6 +70,7 @@ fun ProfileScreen(
     var editName by remember { mutableStateOf(vm.user.name) }
     var isUploading by remember { mutableStateOf(false) }
 
+    var showDeleteAccountDialog by remember { mutableStateOf(false) }
     var showGoalDialog by remember { mutableStateOf(false) }
     var showStepGoalDialog by remember { mutableStateOf(false) }
     var showActivityDialog by remember { mutableStateOf(false) }
@@ -250,7 +251,75 @@ fun ProfileScreen(
             Text("Logout", fontWeight = FontWeight.Bold)
         }
 
+        // Only real accounts have cloud data to delete; demo mode has nothing online.
+        if (!vm.isDemoMode && com.stepstack.app.data.FirebaseManager.isUserLoggedIn()) {
+            TextButton(
+                onClick = { showDeleteAccountDialog = true },
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("Delete my account", color = MaterialTheme.colorScheme.error)
+            }
+        }
+
         Spacer(Modifier.height(32.dp))
+    }
+
+    if (showDeleteAccountDialog) {
+        val usesPassword = com.stepstack.app.data.FirebaseManager.usesPasswordSignIn()
+        var password by remember { mutableStateOf("") }
+        var error by remember { mutableStateOf<String?>(null) }
+        var busy by remember { mutableStateOf(false) }
+        val deleteScope = rememberCoroutineScope()
+
+        AlertDialog(
+            onDismissRequest = { if (!busy) showDeleteAccountDialog = false },
+            title = { Text("Delete your account?", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("This permanently deletes your profile, step history, friendships and leaderboard entries. It can't be undone.")
+                    if (usesPassword) {
+                        OutlinedTextField(
+                            value = password,
+                            onValueChange = { password = it; error = null },
+                            label = { Text("Confirm your password") },
+                            singleLine = true,
+                            visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                            shape = RoundedCornerShape(12.dp)
+                        )
+                    } else {
+                        Text("You'll be asked to confirm with your Google account.", style = MaterialTheme.typography.bodySmall)
+                    }
+                    error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = !busy,
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                    onClick = {
+                        busy = true
+                        deleteScope.launch {
+                            try {
+                                val token = if (usesPassword) null else com.stepstack.app.data.requestGoogleIdToken(context)
+                                if (!usesPassword && token == null) {
+                                    error = "Couldn't confirm with Google (cancelled, or Google sign-in isn't set up yet)."
+                                    busy = false
+                                } else {
+                                    vm.deleteAccount(context, password.ifBlank { null }, token) { result ->
+                                        busy = false
+                                        if (result == null) showDeleteAccountDialog = false else error = result
+                                    }
+                                }
+                            } catch (e: Exception) {
+                                error = e.localizedMessage ?: "Couldn't confirm with Google."
+                                busy = false
+                            }
+                        }
+                    }
+                ) { Text(if (busy) "Deleting…" else "Delete forever") }
+            },
+            dismissButton = { TextButton(enabled = !busy, onClick = { showDeleteAccountDialog = false }) { Text("Cancel") } }
+        )
     }
 
     if (showGoalDialog) {
